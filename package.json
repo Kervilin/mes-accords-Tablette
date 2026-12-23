@@ -21,6 +21,7 @@
   "devDependencies": {
     "@capacitor/filesystem": "^7.1.9",
     "@capacitor/share": "^7.0.4",
+    "@capawesome/capacitor-file-picker": "^7.2.0",
     "@tailwindcss/vite": "4.1.17",
     "@types/node": "22.19.17",
     "@types/react": "19.2.7",

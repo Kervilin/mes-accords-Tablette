@@ -9,6 +9,7 @@ import { identifyChord, midiOf, notesToMidis, toSelection } from "@/lib/piano";
 import { blip, holdChord, playChord, prepareAudio, stopChord } from "@/lib/audio";
 import { registerSW, useInstall, usePwaStatus } from "@/lib/pwa";
 import { Share } from "@capacitor/share";
+import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import { isNative, onAndroidBack } from "@/lib/native";
 import {
   LEFT_MAX_ROWS,
@@ -218,45 +219,58 @@ export default function App() {
       toast("Aucun clavier à exporter.");
       return;
     }
-    const data = {
-      name: cur ?? "Mon clavier",
-      exportedAt: new Date().toISOString(),
-      keyboard: kb
-    };
+    const data = { name: cur ?? "Mon clavier", exportedAt: new Date().toISOString(), keyboard: kb };
     const json = JSON.stringify(data, null, 2);
-    const filename = `${(cur ?? "clavier").replace(/[^a-z0-9]/gi, '_').toLowerCase()}.json`;
-    
-    // Si on est dans l'appli native (Android/Capacitor)
+    const filename = `${(cur ?? "clavier").replace(/[^a-z0-9]/gi, "_").toLowerCase()}.json`;
+
+    // ── Appli Android (Capacitor) ─────────────────────────────────────────
     if (isNative()) {
       try {
-        const { Filesystem, Directory, Encoding } = await import('@capacitor/filesystem');
-        
-        // 1. Sauvegarder dans le cache local
-        const savedFile = await Filesystem.writeFile({
+        // 1. Écrire le fichier dans le dossier Documents de l'appli
+        const result = await Filesystem.writeFile({
           path: filename,
           data: json,
-          directory: Directory.Cache,
-          encoding: Encoding.UTF8
+          directory: Directory.Documents,
+          encoding: Encoding.UTF8,
+          recursive: true,
         });
-        
-        // 2. Ouvrir la feuille de partage native
+        // 2. Proposer le partage natif (Drive, Mail, Bluetooth, Fichiers…)
         await Share.share({
-          title: 'Clavier Mes Accords',
-          text: `Voici le clavier "${cur ?? "Mon clavier"}" exporté depuis Mes Accords.`,
-          url: savedFile.uri,
-          dialogTitle: 'Partager le clavier'
+          title: `Clavier « ${cur ?? "Mon clavier"} »`,
+          text: `Exporter le clavier depuis Mes Accords.`,
+          url: result.uri,
+          dialogTitle: "Partager / sauvegarder le clavier",
         });
-        
-        toast(`Clavier prêt à être partagé ou sauvegardé.`);
+        toast("Clavier prêt à être partagé.");
         return;
       } catch (err) {
-        console.error("Erreur d'export natif:", err);
-        toast("Échec de l'export natif. Tentative d'export web...");
-        // Fallback vers le téléchargement classique si le partage échoue
+        // Si l'utilisateur a annulé le partage, on ne fait rien de plus
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancel|dismiss|abort/i.test(msg)) return;
+        // Sinon on essaie d'écrire dans le cache et on partage depuis là
+        try {
+          const fallback = await Filesystem.writeFile({
+            path: filename,
+            data: json,
+            directory: Directory.Cache,
+            encoding: Encoding.UTF8,
+            recursive: true,
+          });
+          await Share.share({
+            title: `Clavier « ${cur ?? "Mon clavier"} »`,
+            url: fallback.uri,
+            dialogTitle: "Partager / sauvegarder le clavier",
+          });
+          toast("Clavier prêt à être partagé.");
+          return;
+        } catch {
+          toast("Export impossible sur cet appareil. Essayez via un navigateur.");
+          return;
+        }
       }
     }
-    
-    // Export classique pour le web
+
+    // ── Navigateur web (Chrome, Firefox, Safari) ──────────────────────────
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -266,54 +280,85 @@ export default function App() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    toast(`Clavier « ${cur ?? "Mon clavier"} » exporté en JSON.`);
+    toast(`Clavier « ${cur ?? "Mon clavier"} » téléchargé.`);
   };
 
   /* ---------- import JSON ---------- */
   /* ---------- import JSON ---------- */
-  const importKB = () => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.json,application/json';
-    input.style.display = 'none';
-    document.body.appendChild(input);
-    
-    input.addEventListener('change', async (e) => {
-      const target = e.target as HTMLInputElement;
-      const file = target.files?.[0];
-      if (!file) return;
+  /** Charge un clavier depuis un objet JSON parsé. */
+  const applyImportedKB = (data: { name?: string; keyboard: { b: unknown[]; l: unknown[] } }, fallbackName = "Clavier importé") => {
+    if (!data.keyboard || !data.keyboard.b || !data.keyboard.l) {
+      toast("Fichier JSON invalide : structure incorrecte.");
+      return;
+    }
+    const name = (data.name || fallbackName).trim() || "Clavier importé";
+    const nl = writeKB(name, toCSV(data.keyboard as Parameters<typeof toCSV>[0]), list);
+    setList(nl);
+    setKb(data.keyboard as Parameters<typeof toCSV>[0]);
+    setCur(name);
+    try { localStorage.setItem("mac_kb_name", name); } catch {}
+    resetSel();
+    toast(`Clavier « ${name} » importé avec succès.`);
+  };
+
+  const importKB = async () => {
+    // ── Appli Android (Capacitor) ─────────────────────────────────────────
+    if (isNative()) {
       try {
-        const text = await file.text();
-        const data = JSON.parse(text);
-        if (!data.keyboard || !data.keyboard.b || !data.keyboard.l) {
-          toast("Fichier JSON invalide : structure incorrecte.");
+        // Lire un fichier choisi par l'utilisateur via le sélecteur de fichiers Android
+        const { FilePicker } = await import("@capawesome/capacitor-file-picker");
+        const result = await FilePicker.pickFiles({
+          types: ["application/json"],
+          limit: 1,
+          readData: true,
+        });
+        const picked = result.files[0];
+        if (!picked) return;
+        // Les données sont en base64
+        const json = picked.data
+          ? atob(picked.data)
+          : (() => { throw new Error("Données manquantes"); })();
+        const data = JSON.parse(json);
+        applyImportedKB(data, picked.name?.replace(/\.json$/i, "") ?? "Clavier importé");
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancel|dismiss|abort/i.test(msg)) return; // annulation utilisateur
+        // Si le plugin @capawesome n'est pas disponible → fallback Filesystem
+        try {
+          const { data: rawData } = await Filesystem.readFile({
+            path: "clavier.json",
+            directory: Directory.Documents,
+            encoding: Encoding.UTF8,
+          });
+          const data = JSON.parse(rawData as string);
+          applyImportedKB(data);
+          return;
+        } catch {
+          toast("Pour importer, placez le fichier .json dans Mes Fichiers → Documents, nommez-le « clavier.json », puis réessayez.");
           return;
         }
-        const name = data.name || file.name.replace(/\.json$/i, '');
-        
-        // 1. Écrire le clavier dans localStorage
-        const nl = writeKB(name, toCSV(data.keyboard), list);
-        
-        // 2. Mettre à jour la liste
-        setList(nl);
-        
-        // 3. Charger le clavier
-        setKb(data.keyboard);
-        setCur(name);
-        try {
-          localStorage.setItem("mac_kb_name", name);
-        } catch {}
-        resetSel();
-        
-        toast(`Clavier « ${name} » importé avec succès.`);
-      } catch (err) {
+      }
+    }
+
+    // ── Navigateur web ────────────────────────────────────────────────────
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.style.display = "none";
+    document.body.appendChild(input);
+    input.addEventListener("change", async (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      if (!file) { document.body.removeChild(input); return; }
+      try {
+        const text = await file.text();
+        applyImportedKB(JSON.parse(text), file.name.replace(/\.json$/i, ""));
+      } catch {
         toast("Erreur lors de l'import : fichier JSON invalide.");
-        console.error(err);
       } finally {
         document.body.removeChild(input);
       }
     });
-    
     input.click();
   };
   const vm = useMemo(
