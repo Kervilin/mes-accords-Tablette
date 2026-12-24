@@ -230,7 +230,7 @@ export default function App() {
         const result = await Filesystem.writeFile({
           path: filename,
           data: json,
-          directory: Directory.Documents,
+          directory: Directory.Cache,
           encoding: Encoding.UTF8,
           recursive: true,
         });
@@ -328,7 +328,7 @@ export default function App() {
         try {
           const { data: rawData } = await Filesystem.readFile({
             path: "clavier.json",
-            directory: Directory.Documents,
+            directory: Directory.Cache,
             encoding: Encoding.UTF8,
           });
           const data = JSON.parse(rawData as string);
