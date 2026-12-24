@@ -213,7 +213,36 @@ export default function App() {
   }, []);
 
   const automatic = useMemo(() => buildView(kb, S), [kb, S]);
-      /* ---------- export JSON ---------- */
+  /* ---------- copier le JSON (sauvegarde manuelle) ---------- */
+  const copyKB = () => {
+    if (!kb) return;
+    const data = { name: cur ?? "Mon clavier", exportedAt: new Date().toISOString(), keyboard: kb };
+    const json = JSON.stringify(data, null, 2);
+    navigator.clipboard.writeText(json).then(() => {
+      toast("Texte du clavier copié !");
+      setAsk(null);
+    }).catch(() => {
+      toast("Erreur de copie.");
+    });
+  };
+
+  /* ---------- importer depuis le presse-papiers ---------- */
+  const pasteKB = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      const data = JSON.parse(text);
+      if (data.keyboard) {
+        applyImportedKB(data, "Clavier collé");
+        setAsk(null);
+      } else {
+        toast("Texte invalide.");
+      }
+    } catch (err) {
+      toast("Impossible de lire le presse-papiers.");
+    }
+  };
+
+  /* ---------- export JSON ---------- */
   const exportKB = async () => {
     if (!kb) {
       toast("Aucun clavier à exporter.");
@@ -223,10 +252,8 @@ export default function App() {
     const json = JSON.stringify(data, null, 2);
     const filename = `${(cur ?? "clavier").replace(/[^a-z0-9]/gi, "_").toLowerCase()}.json`;
 
-    // ── Appli Android (Capacitor) ─────────────────────────────────────────
     if (isNative()) {
       try {
-        // 1. Écrire le fichier dans le dossier Documents de l'appli
         const result = await Filesystem.writeFile({
           path: filename,
           data: json,
@@ -234,43 +261,18 @@ export default function App() {
           encoding: Encoding.UTF8,
           recursive: true,
         });
-        // 2. Proposer le partage natif (Drive, Mail, Bluetooth, Fichiers…)
         await Share.share({
           title: `Clavier « ${cur ?? "Mon clavier"} »`,
-          text: `Exporter le clavier depuis Mes Accords.`,
           url: result.uri,
           dialogTitle: "Partager / sauvegarder le clavier",
         });
         toast("Clavier prêt à être partagé.");
         return;
       } catch (err) {
-        // Si l'utilisateur a annulé le partage, on ne fait rien de plus
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/cancel|dismiss|abort/i.test(msg)) return;
-        // Sinon on essaie d'écrire dans le cache et on partage depuis là
-        try {
-          const fallback = await Filesystem.writeFile({
-            path: filename,
-            data: json,
-            directory: Directory.Cache,
-            encoding: Encoding.UTF8,
-            recursive: true,
-          });
-          await Share.share({
-            title: `Clavier « ${cur ?? "Mon clavier"} »`,
-            url: fallback.uri,
-            dialogTitle: "Partager / sauvegarder le clavier",
-          });
-          toast("Clavier prêt à être partagé.");
-          return;
-        } catch {
-          toast("Export impossible sur cet appareil. Essayez via un navigateur.");
-          return;
-        }
+        console.error(err);
       }
     }
 
-    // ── Navigateur web (Chrome, Firefox, Safari) ──────────────────────────
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -283,29 +285,26 @@ export default function App() {
     toast(`Clavier « ${cur ?? "Mon clavier"} » téléchargé.`);
   };
 
-  /* ---------- import JSON ---------- */
-  /* ---------- import JSON ---------- */
   /** Charge un clavier depuis un objet JSON parsé. */
-  const applyImportedKB = (data: { name?: string; keyboard: { b: unknown[]; l: unknown[] } }, fallbackName = "Clavier importé") => {
+  const applyImportedKB = (data: any, fallbackName = "Clavier importé") => {
     if (!data.keyboard || !data.keyboard.b || !data.keyboard.l) {
-      toast("Fichier JSON invalide : structure incorrecte.");
+      toast("Fichier JSON invalide.");
       return;
     }
     const name = (data.name || fallbackName).trim() || "Clavier importé";
-    const nl = writeKB(name, toCSV(data.keyboard as Parameters<typeof toCSV>[0]), list);
+    const nl = writeKB(name, toCSV(data.keyboard), list);
     setList(nl);
-    setKb(data.keyboard as Parameters<typeof toCSV>[0]);
+    setKb(data.keyboard);
     setCur(name);
     try { localStorage.setItem("mac_kb_name", name); } catch {}
     resetSel();
-    toast(`Clavier « ${name} » importé avec succès.`);
+    toast(`Clavier « ${name} » importé.`);
   };
 
+  /* ---------- import JSON ---------- */
   const importKB = async () => {
-    // ── Appli Android (Capacitor) ─────────────────────────────────────────
     if (isNative()) {
       try {
-        // Lire un fichier choisi par l'utilisateur via le sélecteur de fichiers Android
         const { FilePicker } = await import("@capawesome/capacitor-file-picker");
         const result = await FilePicker.pickFiles({
           types: ["application/json"],
@@ -314,34 +313,14 @@ export default function App() {
         });
         const picked = result.files[0];
         if (!picked) return;
-        // Les données sont en base64
-        const json = picked.data
-          ? atob(picked.data)
-          : (() => { throw new Error("Données manquantes"); })();
-        const data = JSON.parse(json);
-        applyImportedKB(data, picked.name?.replace(/\.json$/i, "") ?? "Clavier importé");
+        const json = picked.data ? atob(picked.data) : "";
+        applyImportedKB(JSON.parse(json), picked.name?.replace(/\.json$/i, ""));
         return;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/cancel|dismiss|abort/i.test(msg)) return; // annulation utilisateur
-        // Si le plugin @capawesome n'est pas disponible → fallback Filesystem
-        try {
-          const { data: rawData } = await Filesystem.readFile({
-            path: "clavier.json",
-            directory: Directory.Cache,
-            encoding: Encoding.UTF8,
-          });
-          const data = JSON.parse(rawData as string);
-          applyImportedKB(data);
-          return;
-        } catch {
-          toast("Pour importer, placez le fichier .json dans Mes Fichiers → Documents, nommez-le « clavier.json », puis réessayez.");
-          return;
-        }
+        console.error(err);
       }
     }
 
-    // ── Navigateur web ────────────────────────────────────────────────────
     const input = document.createElement("input");
     input.type = "file";
     input.accept = ".json,application/json";
@@ -353,14 +332,12 @@ export default function App() {
       try {
         const text = await file.text();
         applyImportedKB(JSON.parse(text), file.name.replace(/\.json$/i, ""));
-      } catch {
-        toast("Erreur lors de l'import : fichier JSON invalide.");
-      } finally {
-        document.body.removeChild(input);
-      }
+      } catch { toast("Fichier invalide."); }
+      finally { document.body.removeChild(input); }
     });
     input.click();
   };
+
   const vm = useMemo(
     () => manual
       ? buildManualView(kb, S, manual.right, manual.left, manual.touchedLeft, manual.pitches, manual.origin ?? [])
@@ -2037,6 +2014,29 @@ export default function App() {
                       <Icon n="export" /> Importer (depuis un fichier JSON)
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    className="ch min-h-[44px] text-[14px]"
+                    style={{ background: "var(--c-card2)", borderColor: "var(--c-bd)", color: "var(--c-yel)" }}
+                    onClick={copyKB}
+                  >
+                    <span className="inline-flex items-center justify-center gap-2">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                      Copier le texte (sauvegarde manuelle)
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ch min-h-[44px] text-[14px]"
+                    style={{ background: "var(--c-card2)", borderColor: "var(--c-bd)", color: "var(--c-yel)" }}
+                    onClick={pasteKB}
+                  >
+                    <span className="inline-flex items-center justify-center gap-2">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
+                      Coller un texte pour importer
+                    </span>
+                  </button>
+                  <div className="my-1 h-px bg-white/5" />
                   <button
                     type="button"
                     className="ch min-h-[44px] text-[14px]"
